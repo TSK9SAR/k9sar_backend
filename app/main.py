@@ -54,6 +54,7 @@ from app.routes import admin_invites
 from app.routes import public_embeds
 from app.routes import id_headshots
 from app.routes import id_cards
+from app.utils.id_card_access import private_id_responses
 from app.routes.admin_stored_files import router as admin_stored_files_router
 from app.routes.stored_files import router as stored_files_router
 
@@ -67,6 +68,8 @@ app = FastAPI(
     docs_url="/api/docs",
     openapi_url="/api/openapi.json",
 )
+
+app.middleware("http")(private_id_responses)
 
 logger = logging.getLogger("k9sar")
 

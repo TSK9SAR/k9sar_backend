@@ -7,7 +7,9 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.utils.auth import get_current_user
+from app.utils.id_card_access import get_id_card_actor, owned_handler, owns_dog_photo, unavailable
+from typing import Annotated
+from fastapi import Path
 from app.models.user import User
 from app.models.id_headshot import HandlerIdHeadshot, DogIdHeadshot
 
@@ -28,12 +30,13 @@ def _validate_png(data: bytes) -> None:
 
 @router.post("/handlers/{handler_id}")
 def upload_handler_id_headshot(
-    handler_id: int,
+    handler_id: Annotated[int, Path(gt=0)],
     file: UploadFile = File(...),
+    current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ):
-    data = file.file.read()
+    owned_handler(db, current_user, handler_id)
+    data = file.file.read(MAX_BYTES + 1)
     _validate_png(data)
 
     db.query(HandlerIdHeadshot).filter(
@@ -60,9 +63,11 @@ def upload_handler_id_headshot(
 
 @router.get("/handlers/{handler_id}")
 def get_handler_id_headshot(
-    handler_id: int,
+    handler_id: Annotated[int, Path(gt=0)],
+    current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
+    owned_handler(db, current_user, handler_id)
     row = (
         db.query(HandlerIdHeadshot)
         .filter(
@@ -81,12 +86,14 @@ def get_handler_id_headshot(
 
 @router.post("/dogs/{dog_id}")
 def upload_dog_id_headshot(
-    dog_id: int,
+    dog_id: Annotated[int, Path(gt=0)],
     file: UploadFile = File(...),
+    current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ):
-    data = file.file.read()
+    if not owns_dog_photo(db, current_user, dog_id, writing=True):
+        raise unavailable()
+    data = file.file.read(MAX_BYTES + 1)
     _validate_png(data)
 
     db.query(DogIdHeadshot).filter(
@@ -113,9 +120,12 @@ def upload_dog_id_headshot(
 
 @router.get("/dogs/{dog_id}")
 def get_dog_id_headshot(
-    dog_id: int,
+    dog_id: Annotated[int, Path(gt=0)],
+    current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
+    if not owns_dog_photo(db, current_user, dog_id, writing=False):
+        raise unavailable()
     row = (
         db.query(DogIdHeadshot)
         .filter(

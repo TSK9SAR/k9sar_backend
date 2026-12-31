@@ -26,7 +26,12 @@ from app.models.certification import Certification
 from app.models.standard import Standard
 from app.models.discipline import Discipline
 from app.models.id_headshot import DogIdHeadshot
-from app.models.handler_affiliations import HandlerAffiliation
+from typing import Annotated, Literal
+from fastapi import Path as PathParam, Query
+from app.utils.id_card_access import (
+    card_branding, eligible_affiliations, get_id_card_actor,
+    owned_handler, owned_team, owns_dog_photo,
+)
 
 router = APIRouter(prefix="/id-cards", tags=["ID Cards"])
 
@@ -74,7 +79,9 @@ def affiliation_background_data_url(affiliation: Affiliation | None) -> str | No
     if not affiliation or not affiliation.id_card_background_png:
         return None
 
-    mime = affiliation.id_card_background_mime or "image/png"
+    mime = (affiliation.id_card_background_mime or "image/png").lower()
+    if mime not in {"image/png", "image/jpeg", "image/webp"}:
+        return None
     b64 = base64.b64encode(affiliation.id_card_background_png).decode("ascii")
     return f'data:{mime};base64,{b64}'
 
@@ -395,7 +402,6 @@ def render_id_card_page(
   </style>
 </head>
 <body>
-  <button class="print-button" onclick="window.print()">Print</button>
   <div class="page">{card_html}</div>
 </body>
 </html>
@@ -504,7 +510,6 @@ def render_id_card_page(
 </head>
 <body>
 
-<button class="print-button" onclick="window.print()">Print {print_label}</button>
 
 <div class="sheet-wrap">
   <div class="sheet">
@@ -517,30 +522,15 @@ def render_id_card_page(
 
 @router.get("/handlers/{handler_id}", response_class=HTMLResponse)
 def handler_id_card(
-    handler_id: int,
-    layout: str = "single",
-    slot: str = "1",
-    affiliation_id: Optional[int] = None,
+    handler_id: Annotated[int, PathParam(gt=0)],
+    layout: Literal["single", "view", "sheet"] = "single",
+    slot: Annotated[str, Query(pattern="^(all|[1-9]|10)$")] = "1",
+    affiliation_id: Annotated[Optional[int], Query(gt=0)] = None,
+    actor: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
-    handler = (
-        db.query(Handler)
-        .filter(Handler.handler_id == handler_id)
-        .first()
-    )
-
-    if not handler:
-        raise HTTPException(status_code=404, detail="Handler not found")
-
-    affiliation = None
-    if affiliation_id is not None:
-        affiliation = (
-            db.query(Affiliation)
-            .filter(Affiliation.affiliation_id == affiliation_id)
-            .first()
-        )
-        if not affiliation:
-            raise HTTPException(status_code=404, detail="Affiliation not found")
+    handler = owned_handler(db, actor, handler_id)
+    affiliation = card_branding(db, handler.handler_id, affiliation_id)
 
     card_title = html_lib.escape(affiliation_title(affiliation))
     affiliation_lines = affiliation_contact_lines(affiliation)
@@ -637,47 +627,22 @@ def handler_id_card(
             background_data_url=affiliation_background_data_url(affiliation),
             text_theme=affiliation.id_card_text_theme if affiliation else "light",
         ),
-        headers={"Cache-Control": "no-transform"},
     )
 
 @router.get("/teams/{team_id}", response_class=HTMLResponse)
 def team_k9_id_card(
-    team_id: int,
-    layout: str = "single",
-    slot: str = "1",
-    affiliation_id: Optional[int] = None,
+    team_id: Annotated[int, PathParam(gt=0)],
+    layout: Literal["single", "view", "sheet"] = "single",
+    slot: Annotated[str, Query(pattern="^(all|[1-9]|10)$")] = "1",
+    affiliation_id: Annotated[Optional[int], Query(gt=0)] = None,
+    actor: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
     today = date.today()
 
-    team = (
-        db.query(Team)
-        .filter(Team.team_id == team_id)
-        .first()
-    )
+    team, handler = owned_team(db, actor, team_id)
+    affiliation = card_branding(db, handler.handler_id, affiliation_id)
 
-    if not team:
-        raise HTTPException(status_code=404, detail="Team not found")
-
-    handler = (
-        db.query(Handler)
-        .filter(Handler.handler_id == team.handler_id)
-        .first()
-    )
-
-    if not handler:
-        raise HTTPException(status_code=404, detail="Handler not found")
-
-    affiliation = None
-    if affiliation_id is not None:
-        affiliation = (
-            db.query(Affiliation)
-            .filter(Affiliation.affiliation_id == affiliation_id)
-            .first()
-        )
-        if not affiliation:
-            raise HTTPException(status_code=404, detail="Affiliation not found")
-    
     card_title = html_lib.escape(affiliation_title(affiliation))
 
         
@@ -707,7 +672,7 @@ def team_k9_id_card(
         )
         .order_by(DogIdHeadshot.headshot_id.desc())
         .first()
-    )
+    ) if owns_dog_photo(db, actor, dog.dog_id) else None
 
     cert_rows = (
         db.query(
@@ -793,29 +758,17 @@ def team_k9_id_card(
             background_data_url=affiliation_background_data_url(affiliation),
             text_theme=affiliation.id_card_text_theme if affiliation else "light",
         ),
-        headers={"Cache-Control": "no-transform"},
     )
 
 @router.get("/handlers/{handler_id}/id-card-affiliations")
 def handler_id_card_affiliations(
-    handler_id: int,
+    handler_id: Annotated[int, PathParam(gt=0)],
+    actor: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
-    handler = db.query(Handler).filter(Handler.handler_id == handler_id).first()
-    if not handler:
-        raise HTTPException(status_code=404, detail="Handler not found")
-
+    owned_handler(db, actor, handler_id)
     rows = (
-        db.query(Affiliation)
-        .join(
-            HandlerAffiliation,
-            HandlerAffiliation.affiliation_id == Affiliation.affiliation_id,
-        )
-        .filter(
-            HandlerAffiliation.handler_id == handler_id,
-            HandlerAffiliation.ended_at.is_(None),
-            Affiliation.is_active == True,
-        )
+        eligible_affiliations(db, handler_id)
         .order_by(Affiliation.sortorder.asc(), Affiliation.name.asc())
         .all()
     )
