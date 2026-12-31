@@ -11,6 +11,12 @@ import test_forum_email_integration as isolated
 from fastapi import FastAPI
 from app.routes import id_cards as cards, id_headshots as photos, public_api_routes
 from app.models.role import Role
+from app.models.dog import DogOwnershipEvent
+from app.routes import dog_routes, documents, admin_dogs, team_routes
+from scripts import primary_owner as migration
+from sqlalchemy import create_engine
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from app.models.handler_affiliations import HandlerAffiliation
 from app.utils.id_card_access import private_id_responses
 from app.utils.jwt_handler import create_access_token
@@ -33,7 +39,7 @@ class IdAccessTests(unittest.TestCase):
         self.app.include_router(photos.router, prefix="/api")
         self.app.include_router(public_api_routes.router)
         self.tables = [model.__table__ for model in (
-            cards.User, cards.Handler, cards.Team, cards.Dog, cards.Affiliation,
+            DogOwnershipEvent, cards.User, cards.Handler, cards.Team, cards.Dog, cards.Affiliation,
             HandlerAffiliation, cards.HandlerIdHeadshot, cards.DogIdHeadshot,
             cards.Certification, cards.Discipline, cards.Standard)]
         self.tables.extend(database.Base.metadata.tables[k] for k in ("roles", "user_roles"))
@@ -45,11 +51,13 @@ class IdAccessTests(unittest.TestCase):
                                    last_name="Dummy", email=f"user{n}@example.invalid",
                                    password_hash="unused", is_active=n != 3))
             self.db.add(cards.Handler(handler_id=10+n, user_id=n))
+        member = self.db.get(cards.User, 1)
+        member.roles.append(Role(role_id=1, role_name="member"))
         elevated = self.db.get(cards.User, 2)
         elevated.roles.extend([Role(role_id=2, role_name="supervisor"),
                                                  Role(role_id=3, role_name="admin")])
         self.db.add(cards.Team(team_id=21, dog_id=31, handler_id=11, status="active"))
-        self.db.add(cards.Dog(dog_id=31, name="Test Dog"))
+        self.db.add(cards.Dog(primary_handler_id=11, dog_id=31, name="Test Dog"))
         now = datetime.utcnow()
         for n in range(1, 6):
             self.db.add(cards.Affiliation(affiliation_id=n, name=f"Brand{n}", is_active=n != 2))
@@ -64,7 +72,7 @@ class IdAccessTests(unittest.TestCase):
         self.db.close()
         database.Base.metadata.drop_all(database.engine, tables=self.tables)
 
-    def request(self, path, expected, token=None, upload=False):
+    def request(self, path, expected, token=None, upload=False, method="GET", payload=None):
         url, _, query = path.partition("?")
         headers = [(b"authorization", b"Bearer " + token.encode())] if token else []
         body = b""
@@ -72,6 +80,12 @@ class IdAccessTests(unittest.TestCase):
             headers.append((b"content-type", b"multipart/form-data; boundary=test"))
             body = (b'--test\r\nContent-Disposition: form-data; name="file"; filename="photo.png"\r\n'
                     b'Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\nfixture\r\n--test--\r\n')
+
+            if path.endswith("/documents/upload"):
+                body = b'--test\r\nContent-Disposition: form-data; name="dog_id"\r\n\r\n31\r\n' + body
+        if payload is not None:
+            headers.append((b"content-type", b"application/json"))
+            body = json.dumps(payload).encode()
 
         async def run():
             messages = []
@@ -88,14 +102,14 @@ class IdAccessTests(unittest.TestCase):
                 messages.append(item)
 
             await self.app({"type": "http", "http_version": "1.1", "scheme": "http",
-                            "method": "POST" if upload else "GET", "path": url,
+                            "method": "POST" if upload else method, "path": url,
                             "query_string": query.encode(), "headers": headers}, receive, send)
             return messages
 
         start, *rest = asyncio.run(run())
         data = b"".join(m.get("body", b"") for m in rest)
         self.assertEqual(start["status"], expected, (path, data[:120]))
-        if url.startswith("/api/"):
+        if url.startswith("/api/id-"):
             self.assertIn(b"no-store", dict(start["headers"])[b"cache-control"])
         return data
 
@@ -164,10 +178,83 @@ class IdAccessTests(unittest.TestCase):
             self.assertIn(b"data:image/png;base64," + base64.b64encode(photo),
                           self.request(own, 200, actor))
             self.request(foreign, 404, actor)
-            self.request(DOG, 404, actor, True)
+            self.request(DOG, 200 if actor == self.owner else 404, actor, True)
         self.db.query(cards.Team).filter_by(team_id=22).update({"status": "inactive"})
         self.db.commit()
         self.request(DOG, 404, self.other)
-        self.request(DOG, 404, self.owner, True)
+        self.request(DOG, 200, self.owner, True)
         self.assertEqual(photo, self.request(DOG, 200, self.owner))
-        self.assertEqual(self.db.query(cards.DogIdHeadshot).count(), 1)
+        self.assertEqual(self.db.query(cards.DogIdHeadshot).count(), 3)
+
+
+    def test_owner_and_admin(self):
+        for module in (dog_routes, admin_dogs, documents, team_routes):
+            self.app.include_router(module.router, prefix="/api")
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(documents, "UPLOAD_ROOT", Path(folder)))
+        info = dict(name="Updated", breed="Fixture", sex="Male", dob=None, photo_url=None)
+        def write(path, status, token, data, method="PUT"):
+            return json.loads(self.request(path, status, token, method=method, payload=data))
+        dog = "/api/dogs/31"
+        admin = "/api/admin/dogs/31/owner"
+        upload = "/api/documents/upload"
+        change = dict(expected_handler_id=11, primary_handler_id=12)
+        write("/api/teams/", 200, self.other, dict(dog_id=31, status="active"), "POST")
+        self.assertTrue(json.loads(self.request(dog, 200, self.owner))["can_edit"])
+        self.assertFalse(json.loads(self.request(dog, 200, self.other))["can_edit"])
+        write(dog, 404, self.other, info)
+        write(dog, 401, create_access_token(1, extra={"typ":"2fa"}), info)
+        self.request(upload, 404, self.other, True)
+        self.request(upload, 401, create_access_token(1, extra={"typ":"2fa"}), True)
+        write("/api/dogs", 403, self.owner, {"user_id":2,"dog":info}, "POST")
+        self.assertFalse(list(Path(folder).iterdir()))
+        self.request(upload, 200, self.owner, True)
+        self.assertTrue(write(dog, 200, self.owner, dict(info, primary_handler_id=12))["can_edit"])
+        write(admin, 403, create_access_token(1, mfa_verified=True), change)
+        write(admin, 403, create_access_token(2), change)
+        self.request("/api/admin/dogs/ownership/options", 200, self.other)
+        write(admin, 200, self.other, change)
+        write(admin, 409, self.other, change)
+        event = self.db.query(DogOwnershipEvent).one()
+        self.assertEqual((event.previous_handler_id,event.primary_handler_id,event.actor_user_id),(11,12,2))
+        write(dog, 404, self.owner, info)
+        self.request(DOG, 404, self.owner, True)
+        self.request(DOG, 200, create_access_token(2), True)
+        self.request(DOG, 200, self.owner)
+        write(admin, 200, self.other, dict(expected_handler_id=12, primary_handler_id=None))
+        self.request(DOG, 404, self.other, True)
+        self.request(upload, 404, self.owner, True)
+        write(dog, 404, self.owner, info)
+        write(admin, 200, self.other, dict(expected_handler_id=None, primary_handler_id=11))
+        created = write("/api/dogs/", 200, self.owner, info, "POST")
+        self.assertEqual(self.db.get(cards.Dog,created["dog_id"]).primary_handler_id,11)
+        delegated = write("/api/dogs", 200, self.other, {"user_id": None, "dog":info}, "POST")
+        self.assertIsNone(self.db.get(cards.Dog,delegated["dog_id"]).primary_handler_id)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_snapshot(self):
+        with create_engine("sqlite://").begin() as c:
+            for stmt in ("CREATE TABLE dogs(dog_id INT PRIMARY KEY)",
+                         "CREATE TABLE handlers(handler_id INT PRIMARY KEY,user_id INT)",
+                         "CREATE TABLE users(user_id INT PRIMARY KEY)",
+                         "CREATE TABLE teams(handler_id INT,dog_id INT,status TEXT)",
+                         "INSERT INTO dogs VALUES(1),(2),(3),(4)",
+                         "INSERT INTO users VALUES(1),(2)",
+                         "INSERT INTO handlers VALUES(11,1),(12,2)",
+                         "INSERT INTO teams VALUES(11,1,'inactive'),(11,1,'active'),(12,2,'inactive'),"
+                         "(11,2,'active'),(12,4,'inactive')"):
+                c.exec_driver_sql(stmt)
+            self.assertEqual(migration.preview(c),(4,2,1,1))
+            for _ in range(2):
+                migration.schema(c)
+                migration.apply(c)
+            self.assertEqual(c.exec_driver_sql("SELECT primary_handler_id FROM dogs ORDER BY dog_id").scalars().all(),
+                             [11,None,None,12])
+            self.assertEqual(c.exec_driver_sql("SELECT COUNT(*) FROM dog_ownership_events").scalar(),4)
+            migration.undo(c)
+            self.assertEqual(c.exec_driver_sql("SELECT COUNT(primary_handler_id) FROM dogs").scalar(),0)
+            migration.apply(c)
+            c.exec_driver_sql("INSERT INTO teams VALUES(11,3,'active')")
+            migration.apply(c)
+            self.assertIsNone(c.exec_driver_sql("SELECT primary_handler_id FROM dogs WHERE dog_id=3").scalar())

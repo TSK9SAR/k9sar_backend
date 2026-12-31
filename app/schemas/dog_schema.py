@@ -69,6 +69,7 @@ class DogUpdate(BaseModel):
 
 
 class DogOut(DogBase):
+    can_edit: bool = False
     dog_id: int
     created_at: datetime
 

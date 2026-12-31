@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime
+from sqlalchemy import ForeignKey, Column, Integer, String, DateTime
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from app.database import Base
@@ -7,6 +7,7 @@ class Dog(Base):
     __tablename__ = "dogs"
 
     dog_id = Column(Integer, primary_key=True, index=True)
+    primary_handler_id = Column(Integer, ForeignKey("handlers.handler_id", ondelete="RESTRICT"), nullable=True, index=True)
     name = Column(String(100), nullable=False)
     breed = Column(String(100))
     sex = Column(String(20))
@@ -21,3 +22,15 @@ class Dog(Base):
         back_populates="dog",
         cascade="all, delete-orphan",
     )
+
+
+class DogOwnershipEvent(Base):
+    """Immutable snapshots survive deletion of the referenced records."""
+    __tablename__ = "dog_ownership_events"
+    event_id = Column(Integer, primary_key=True)
+    dog_id = Column(Integer, nullable=False, index=True)
+    previous_handler_id = Column(Integer)
+    primary_handler_id = Column(Integer)
+    actor_user_id = Column(Integer)
+    action = Column(String(32), nullable=False)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())

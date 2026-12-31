@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.utils.id_card_access import (
-    get_id_card_actor, owned_handler, can_read_dog_photo, can_replace_dog_photo, unavailable,
+    get_id_card_actor, owned_handler, can_read_dog_photo, require_primary, unavailable,
 )
 from typing import Annotated
 from fastapi import Path
@@ -93,8 +93,7 @@ def upload_dog_id_headshot(
     current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
-    if not can_replace_dog_photo(db, current_user, dog_id):
-        raise unavailable()
+    require_primary(db, current_user, dog_id)
     data = file.file.read(MAX_BYTES + 1)
     _validate_png(data)
 

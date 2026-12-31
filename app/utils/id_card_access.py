@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.models.handler import Affiliation, Handler
 from app.models.handler_affiliations import HandlerAffiliation
 from app.models.team import Team
+from app.models.dog import Dog, DogOwnershipEvent
 from app.models.user import User
 from app.utils.auth import get_current_user, get_token_payload
 
@@ -43,24 +44,32 @@ def owned_team(db: Session, actor: User, team_id: int):
     return row
 
 
+def is_primary(db: Session, actor: User, dog: Dog) -> bool:
+    return dog.primary_handler_id is not None and db.query(Handler.handler_id).filter_by(
+        handler_id=dog.primary_handler_id, user_id=actor.user_id).first() is not None
+
+
+def require_primary(db: Session, actor: User, dog_id: int) -> Dog:
+    dog = db.query(Dog).filter_by(dog_id=dog_id).populate_existing().with_for_update().first()
+    if not dog or not is_primary(db, actor, dog):
+        raise unavailable()
+    return dog
+
+
+def register_owner(db: Session, dog: Dog, handler_id: int | None, actor: User, action: str):
+    db.add(DogOwnershipEvent(dog_id=dog.dog_id, previous_handler_id=dog.primary_handler_id,
+                             primary_handler_id=handler_id, actor_user_id=actor.user_id, action=action))
+    dog.primary_handler_id = handler_id
+
+
 def can_read_dog_photo(db: Session, actor: User, dog_id: int) -> bool:
-    # Standalone previews require a current pairing. Team cards already
-    # enforce ownership of the exact team before loading its dog's photo.
+    dog = db.get(Dog, dog_id)
+    if dog and is_primary(db, actor, dog):
+        return True
     return (db.query(Team.team_id)
             .join(Handler, Handler.handler_id == Team.handler_id)
             .filter(Team.dog_id == dog_id, Team.status == "active",
                     Handler.user_id == actor.user_id).first() is not None)
-
-
-def can_replace_dog_photo(db: Session, actor: User, dog_id: int) -> bool:
-    # Dogs have no owner column. A second (even historical) handler makes
-    # the dog-wide photo ambiguous. Do not trust a newly added pairing alone.
-    query = (db.query(Handler.user_id, Team.status)
-             .select_from(Team).outerjoin(Handler, Handler.handler_id == Team.handler_id)
-             .filter(Team.dog_id == dog_id))
-    pairs = query.with_for_update().all()
-    return (any(status == "active" for _, status in pairs)
-            and all(uid == actor.user_id for uid, _ in pairs))
 
 
 def eligible_affiliations(db: Session, handler_id: int):
@@ -87,7 +96,7 @@ def card_branding(db: Session, handler_id: int, affiliation_id: int | None):
 
 async def private_id_responses(request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith(("/api/id-cards/", "/api/id-headshots/")):
+    if request.url.path.startswith(("/api/id-cards/", "/api/id-headshots/", "/api/dogs/", "/api/admin/dogs/")):
         response.headers["Cache-Control"] = "private, no-store, no-transform"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
