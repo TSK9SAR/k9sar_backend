@@ -17,7 +17,7 @@ class TeamCreate(BaseModel):
     # handler_id: Optional[int] = None  # optional for backward compat
 
 class TeamUpdate(BaseModel):
-    status: Optional[str]
+    status: TeamStatus
 
 class TeamOut(TeamBase):
     team_id: int

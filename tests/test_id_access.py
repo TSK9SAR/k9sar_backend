@@ -11,7 +11,7 @@ import test_forum_email_integration as isolated
 from fastapi import FastAPI
 from app.routes import id_cards as cards, id_headshots as photos, public_api_routes
 from app.models.role import Role
-from app.models.dog import DogOwnershipEvent
+from app.models.dog import DogOwnershipEvent, DogStatusEvent
 from app.routes import dog_routes, documents, admin_dogs, team_routes
 from scripts import primary_owner as migration
 from sqlalchemy import create_engine
@@ -39,7 +39,7 @@ class IdAccessTests(unittest.TestCase):
         self.app.include_router(photos.router, prefix="/api")
         self.app.include_router(public_api_routes.router)
         self.tables = [model.__table__ for model in (
-            DogOwnershipEvent, cards.User, cards.Handler, cards.Team, cards.Dog, cards.Affiliation,
+            DogStatusEvent, DogOwnershipEvent, cards.User, cards.Handler, cards.Team, cards.Dog, cards.Affiliation,
             HandlerAffiliation, cards.HandlerIdHeadshot, cards.DogIdHeadshot,
             cards.Certification, cards.Discipline, cards.Standard)]
         self.tables.extend(database.Base.metadata.tables[k] for k in ("roles", "user_roles"))
@@ -50,7 +50,7 @@ class IdAccessTests(unittest.TestCase):
             self.db.add(cards.User(user_id=n, username=f"user{n}", first_name="A < B",
                                    last_name="Dummy", email=f"user{n}@example.invalid",
                                    password_hash="unused", is_active=n != 3))
-            self.db.add(cards.Handler(handler_id=10+n, user_id=n))
+            self.db.add(cards.Handler(handler_id=10+n, user_id=n, status="active"))
         member = self.db.get(cards.User, 1)
         member.roles.append(Role(role_id=1, role_name="member"))
         elevated = self.db.get(cards.User, 2)
@@ -230,6 +230,102 @@ class IdAccessTests(unittest.TestCase):
         self.assertEqual(self.db.get(cards.Dog,created["dog_id"]).primary_handler_id,11)
         delegated = write("/api/dogs", 200, self.other, {"user_id": None, "dog":info}, "POST")
         self.assertIsNone(self.db.get(cards.Dog,delegated["dog_id"]).primary_handler_id)
+
+
+    def test_dog_status(self):
+        from datetime import date
+        from app.routes import admin_teams
+        for module in (dog_routes, admin_dogs, team_routes, admin_teams):
+            self.app.include_router(module.router, prefix="/api")
+        def write(url, code, token, status, method="PUT", **extra):
+            return self.request(url, code, token, method=method, payload=dict(status=status, **extra))
+        def state():
+            self.db.expire_all()
+            return [t.status for t in self.db.query(cards.Team).order_by(cards.Team.team_id)]
+        dog, admin = "/api/dogs/31", "/api/admin/dogs/31"
+        team, elevated = "/api/teams/21", "/api/admin/teams/21"
+        self.db.add(cards.Team(team_id=22, dog_id=31, handler_id=12, status="retired"))
+        self.db.add(cards.Team(team_id=23, dog_id=31, handler_id=11, status="suspended"))
+        self.db.add(cards.Certification(certification_id=77, team_id=21, standard_id=1,
+                    supervisor_id=1, date_awarded=date(2020,1,1), expires_at=date(2030,1,1), status="active"))
+        self.db.commit()
+        self.assertEqual(json.loads(self.request(dog,200,self.owner))["status"], "active")
+        write(dog,401,None,"retired")
+        write(dog,404,self.other,"retired")
+        write(dog,422,self.owner,"unknown")
+        write(dog,422,self.owner,None)
+        write(admin,403,create_access_token(2),"deceased","PATCH")
+        write(admin,403,create_access_token(1,mfa_verified=True),"retired","PATCH")
+        write(team,401,None,"active")
+        write(team,404,self.other,"active")
+        self.assertEqual(state(),["active","retired","suspended"])
+        write(dog,200,self.owner,"retired",expected_status="active")
+        self.assertEqual(state(),["inactive"]*3)
+        write(dog,409,self.owner,"active",expected_status="deceased")
+        for target in ("active","suspended","retired"):
+            write(team,409,self.owner,target)
+            write(elevated,409,self.other,target,"PATCH")
+        write("/api/teams/",409,self.other,"active","POST",dog_id=31)
+        self.assertEqual(json.loads(self.request("/api/teams/mine",200,self.owner))["teams"],[])
+        write(admin,200,self.other,"deceased","PATCH")
+        write(team,409,self.owner,"active")
+        self.assertEqual(state(),["inactive"]*3)
+        write(admin,200,self.other,"active","PATCH")
+        self.assertEqual(state(),["inactive"]*3)
+        write(team,200,self.owner,"active")
+        write(dog,200,self.owner,"deceased")
+        self.assertEqual(state(),["inactive"]*3)
+        self.assertEqual(self.db.get(cards.Certification,77).status,"active")
+        self.assertIn(b"Standing: ACTIVE",self.request("/verify/cert/77",200))
+        self.assertEqual(self.db.query(DogStatusEvent).count(),4)
+        self.db.get(cards.Handler,11).status="inactive"
+        self.db.commit()
+        write(dog,404,self.owner,"active")
+        self.db.get(cards.Handler,11).status="active"
+        self.db.get(cards.Dog,31).primary_handler_id=None
+        self.db.commit()
+        write(dog,404,self.owner,"active")
+        write(admin,200,self.other,"active","PATCH")
+
+    def test_status_rollback_and_lock(self):
+        from app.services.dog_status import lock_dog, update_dog_fields
+        from app.schemas.dog_schema import DogUpdate
+        from sqlalchemy.dialects.mysql import dialect
+        from sqlalchemy import event
+        locks = []
+        def capture(execution):
+            sql = str(execution.statement.compile(dialect=dialect()))
+            if "FOR UPDATE" in sql:
+                locks.append(sql)
+        event.listen(self.db,"do_orm_execute",capture)
+        dog = lock_dog(self.db,31)
+        update_dog_fields(self.db,dog,DogUpdate(status="retired"),self.db.get(cards.User,1))
+        self.db.flush()
+        self.assertTrue(any("FROM dogs" in sql for sql in locks))
+        self.db.rollback()
+        self.assertEqual(self.db.get(cards.Team,21).status,"active")
+        self.assertEqual(self.db.get(cards.Dog,31).status,"active")
+        self.assertEqual(self.db.query(DogStatusEvent).count(),0)
+
+
+class StatusMigrationTests(unittest.TestCase):
+    def test_upgrade(self):
+        from scripts.dog_status import upgrade, rollback_preflight
+        with create_engine("sqlite://").begin() as c:
+            for stmt in ("CREATE TABLE dogs(dog_id INT PRIMARY KEY)",
+                         "CREATE TABLE teams(dog_id INT,status TEXT)",
+                         "INSERT INTO dogs VALUES(1)",
+                         "INSERT INTO teams VALUES(1,'inactive')"):
+                c.exec_driver_sql(stmt)
+            upgrade(c)
+            rollback_preflight(c)
+            c.exec_driver_sql("INSERT INTO dogs(dog_id) VALUES(2)")
+            self.assertEqual(c.exec_driver_sql("SELECT status FROM dogs").scalars().all(),["active"]*2)
+            c.exec_driver_sql("UPDATE dogs SET status='retired' WHERE dog_id=1")
+            upgrade(c)
+            with self.assertRaises(RuntimeError):
+                rollback_preflight(c)
+            self.assertEqual(c.exec_driver_sql("SELECT status FROM teams").scalar(),"inactive")
 
 
 class MigrationTests(unittest.TestCase):

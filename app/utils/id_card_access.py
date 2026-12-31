@@ -49,9 +49,14 @@ def is_primary(db: Session, actor: User, dog: Dog) -> bool:
         handler_id=dog.primary_handler_id, user_id=actor.user_id).first() is not None
 
 
+def can_edit_dog(db: Session, actor: User, dog: Dog) -> bool:
+    return is_primary(db, actor, dog) and db.query(Handler.handler_id).filter(
+        Handler.handler_id == dog.primary_handler_id, Handler.status == "active").first() is not None
+
+
 def require_primary(db: Session, actor: User, dog_id: int) -> Dog:
     dog = db.query(Dog).filter_by(dog_id=dog_id).populate_existing().with_for_update().first()
-    if not dog or not is_primary(db, actor, dog):
+    if not dog or not can_edit_dog(db, actor, dog):
         raise unavailable()
     return dog
 

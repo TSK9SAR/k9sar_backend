@@ -10,10 +10,13 @@ from app.models.handler import Handler
 from app.models.user import User
 from app.models.team import Team
 from app.models.dog import Dog
+from app.schemas.dog_schema import DogStatus
+from app.services.dog_status import lock_dog, update_dog_fields
 
 router = APIRouter(prefix="/admin/dogs", tags=["admin-dogs"])
 
 class AdminDogOut(BaseModel):
+    status: DogStatus
     dog_id: int
     name: Optional[str] = None
     breed: Optional[str] = None
@@ -26,6 +29,8 @@ class AdminDogOut(BaseModel):
         from_attributes = True  # pydantic v2
 
 class AdminDogPatch(BaseModel):
+    status: DogStatus | None = None
+    expected_status: DogStatus | None = None
     name: Optional[str] = None
     breed: Optional[str] = None
     sex: Optional[str] = None
@@ -51,14 +56,8 @@ def admin_patch_dog(
     current_user=Depends(require_supervisor),
     _mfa=Depends(require_mfa_verified),  # <-- add this
 ):
-    d = db.query(Dog).filter(Dog.dog_id == dog_id).first()
-    if not d:
-        raise HTTPException(status_code=404, detail="Dog not found")
-
-    # Only update provided fields
-    for k, v in payload.model_dump(exclude_unset=True).items():
-        setattr(d, k, v)
-
+    d = lock_dog(db, dog_id)
+    update_dog_fields(db, d, payload, current_user)
     db.add(d)
     db.commit()
     db.refresh(d)

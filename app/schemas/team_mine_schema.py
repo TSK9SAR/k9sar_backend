@@ -3,6 +3,7 @@ from typing import Optional, List
 from pydantic import BaseModel
 
 class DogOut(BaseModel):
+    status: str
     dog_id: int
     name: str
     breed: Optional[str] = None

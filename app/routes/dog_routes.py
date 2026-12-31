@@ -5,13 +5,14 @@ from app.database import get_db
 from app.models.dog import Dog
 from app.schemas.dog_schema import DogCreate, DogOut, DogUpdate
 from app.utils.auth import require_admin, require_mfa_verified, get_token_payload
-from app.utils.id_card_access import get_id_card_actor, require_primary, register_owner, is_primary
+from app.utils.id_card_access import get_id_card_actor, require_primary, register_owner, can_edit_dog
 from datetime import datetime
 from app.utils.authz import require_member
 from app.models.user import User
 from app.models.handler import Handler
 from app.models.dog import Dog
 from app.models.team import Team
+from app.services.dog_status import update_dog_fields
 
 
 router = APIRouter(prefix="/dogs", tags=["Dogs"])
@@ -44,6 +45,7 @@ def search_dogs(
         {
             "dog_id": d.dog_id,
             "name": d.name,
+            "status": d.status,
             "breed": d.breed,
             "sex": d.sex,
             "dob": d.dob,
@@ -64,7 +66,7 @@ def create_dog(dog: DogCreate,
     register_owner(db, new_dog, handler.handler_id, current_user, "registration")
     db.commit()
     db.refresh(new_dog)
-    new_dog.can_edit = True
+    new_dog.can_edit = can_edit_dog(db, current_user, new_dog)
     return new_dog
 
 @router.get("/owned/list")
@@ -79,7 +81,7 @@ def get_dog(dog_id: int, db: Session = Depends(get_db), current_user = Depends(g
     dog = db.query(Dog).filter(Dog.dog_id == dog_id).first()
     if not dog:
         raise HTTPException(status_code=404, detail="Dog not found")
-    dog.can_edit = is_primary(db, current_user, dog)
+    dog.can_edit = can_edit_dog(db, current_user, dog)
     return dog
 
 @router.put("/{dog_id}", response_model=DogOut)
@@ -87,8 +89,7 @@ def update_dog(dog_id: int, update: DogUpdate,
                db: Session = Depends(get_db),
                current_user = Depends(get_id_card_actor)):
     dog = require_primary(db, current_user, dog_id)
-    for k, v in update.model_dump(exclude_unset=True).items():
-        setattr(dog, k, v)
+    update_dog_fields(db, dog, update, current_user)
     db.commit()
     db.refresh(dog)
     dog.can_edit = True
@@ -99,7 +100,7 @@ def ensure_handler(db: Session, user_id: int) -> Handler:
     handler = db.query(Handler).filter(Handler.user_id == user_id).first()
     if handler:
         return handler
-    handler = Handler(user_id=user_id)
+    handler = Handler(user_id=user_id, status="active")
     db.add(handler)
     db.flush()
     return handler

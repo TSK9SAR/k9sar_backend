@@ -1,5 +1,7 @@
 from datetime import date, datetime
-from typing import Optional, Any
+from typing import Optional, Any, Literal
+
+DogStatus = Literal["active", "retired", "deceased"]
 from pydantic import BaseModel, field_validator
 
 def parse_date_flexible(v: Any) -> Optional[date]:
@@ -56,11 +58,13 @@ class DogCreate(DogBase):
 
 
 class DogUpdate(BaseModel):
-    name: Optional[str]
-    breed: Optional[str]
-    sex: Optional[str]
-    dob: Optional[date] = None  
-    photo_url: Optional[str]
+    status: DogStatus | None = None
+    expected_status: DogStatus | None = None
+    name: Optional[str] = None
+    breed: Optional[str] = None
+    sex: Optional[str] = None
+    dob: Optional[date] = None
+    photo_url: Optional[str] = None
 
     @field_validator("dob", mode="before")
     @classmethod
@@ -69,6 +73,7 @@ class DogUpdate(BaseModel):
 
 
 class DogOut(DogBase):
+    status: DogStatus
     can_edit: bool = False
     dog_id: int
     created_at: datetime
