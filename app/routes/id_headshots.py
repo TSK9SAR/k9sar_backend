@@ -7,7 +7,9 @@ from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.utils.id_card_access import get_id_card_actor, owned_handler, owns_dog_photo, unavailable
+from app.utils.id_card_access import (
+    get_id_card_actor, owned_handler, can_read_dog_photo, can_replace_dog_photo, unavailable,
+)
 from typing import Annotated
 from fastapi import Path
 from app.models.user import User
@@ -91,7 +93,7 @@ def upload_dog_id_headshot(
     current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
-    if not owns_dog_photo(db, current_user, dog_id, writing=True):
+    if not can_replace_dog_photo(db, current_user, dog_id):
         raise unavailable()
     data = file.file.read(MAX_BYTES + 1)
     _validate_png(data)
@@ -124,7 +126,7 @@ def get_dog_id_headshot(
     current_user: User = Depends(get_id_card_actor),
     db: Session = Depends(get_db),
 ):
-    if not owns_dog_photo(db, current_user, dog_id, writing=False):
+    if not can_read_dog_photo(db, current_user, dog_id):
         raise unavailable()
     row = (
         db.query(DogIdHeadshot)

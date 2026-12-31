@@ -30,7 +30,7 @@ from typing import Annotated, Literal
 from fastapi import Path as PathParam, Query
 from app.utils.id_card_access import (
     card_branding, eligible_affiliations, get_id_card_actor,
-    owned_handler, owned_team, owns_dog_photo,
+    owned_handler, owned_team,
 )
 
 router = APIRouter(prefix="/id-cards", tags=["ID Cards"])
@@ -672,7 +672,7 @@ def team_k9_id_card(
         )
         .order_by(DogIdHeadshot.headshot_id.desc())
         .first()
-    ) if owns_dog_photo(db, actor, dog.dog_id) else None
+    )
 
     cert_rows = (
         db.query(

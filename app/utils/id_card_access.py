@@ -43,13 +43,22 @@ def owned_team(db: Session, actor: User, team_id: int):
     return row
 
 
-def owns_dog_photo(db: Session, actor: User, dog_id: int, *, writing=False):
+def can_read_dog_photo(db: Session, actor: User, dog_id: int) -> bool:
+    # Standalone previews require a current pairing. Team cards already
+    # enforce ownership of the exact team before loading its dog's photo.
+    return (db.query(Team.team_id)
+            .join(Handler, Handler.handler_id == Team.handler_id)
+            .filter(Team.dog_id == dog_id, Team.status == "active",
+                    Handler.user_id == actor.user_id).first() is not None)
+
+
+def can_replace_dog_photo(db: Session, actor: User, dog_id: int) -> bool:
     # Dogs have no owner column. A second (even historical) handler makes
     # the dog-wide photo ambiguous. Do not trust a newly added pairing alone.
     query = (db.query(Handler.user_id, Team.status)
              .select_from(Team).outerjoin(Handler, Handler.handler_id == Team.handler_id)
              .filter(Team.dog_id == dog_id))
-    pairs = (query.with_for_update() if writing else query).all()
+    pairs = query.with_for_update().all()
     return (any(status == "active" for _, status in pairs)
             and all(uid == actor.user_id for uid, _ in pairs))
 

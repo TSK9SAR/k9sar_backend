@@ -1,5 +1,6 @@
 """Exercise real bearer dependencies against synthetic SQLite records only."""
 import asyncio
+import base64
 import json
 import os
 import unittest
@@ -144,9 +145,29 @@ class IdAccessTests(unittest.TestCase):
             self.assertEqual(self.db.query(model).filter_by(is_active=True).count(), 1)
             self.assertEqual(self.db.query(model).count(), 2)
         self.assertIn(b"data:image/png;base64,iVBOR", self.request(TEAM, 200, self.owner))
+
+    def test_shared_photo_read_only(self):
+        self.request(DOG, 200, self.owner, True)
+        photo = self.request(DOG, 200, self.owner)
         self.db.add(cards.Team(team_id=22, handler_id=12, dog_id=31, status="active"))
+        self.db.get(cards.User, 3).is_active = True
         self.db.commit()
-        for actor in (self.owner, self.other):
-            self.request(DOG, 404, actor)
+        other_team = "/api/id-cards/teams/22"
+        unrelated = create_access_token(3)
+        for path in (DOG, TEAM, other_team):
+            self.request(path, 401)
+            self.request(path, 404, unrelated)
+        self.request(DOG, 404, unrelated, True)
+        for actor, own, foreign in ((self.owner, TEAM, other_team),
+                                    (create_access_token(2), other_team, TEAM)):
+            self.assertEqual(photo, self.request(DOG, 200, actor))
+            self.assertIn(b"data:image/png;base64," + base64.b64encode(photo),
+                          self.request(own, 200, actor))
+            self.request(foreign, 404, actor)
             self.request(DOG, 404, actor, True)
-        self.assertNotIn(b'class="photo"', self.request(TEAM, 200, self.owner))
+        self.db.query(cards.Team).filter_by(team_id=22).update({"status": "inactive"})
+        self.db.commit()
+        self.request(DOG, 404, self.other)
+        self.request(DOG, 404, self.owner, True)
+        self.assertEqual(photo, self.request(DOG, 200, self.owner))
+        self.assertEqual(self.db.query(cards.DogIdHeadshot).count(), 1)
