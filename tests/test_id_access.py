@@ -38,12 +38,14 @@ class IdAccessTests(unittest.TestCase):
         self.tables.extend(database.Base.metadata.tables[k] for k in ("roles", "user_roles"))
         database.Base.metadata.create_all(database.engine, tables=self.tables)
         self.db = database.SessionLocal()
+        self.addCleanup(self.clean_database)
         for n in range(1, 4):
             self.db.add(cards.User(user_id=n, username=f"user{n}", first_name="A < B",
                                    last_name="Dummy", email=f"user{n}@example.invalid",
                                    password_hash="unused", is_active=n != 3))
             self.db.add(cards.Handler(handler_id=10+n, user_id=n))
-        self.db.get(cards.User, 2).roles.extend([Role(role_id=2, role_name="supervisor"),
+        elevated = self.db.get(cards.User, 2)
+        elevated.roles.extend([Role(role_id=2, role_name="supervisor"),
                                                  Role(role_id=3, role_name="admin")])
         self.db.add(cards.Team(team_id=21, dog_id=31, handler_id=11, status="active"))
         self.db.add(cards.Dog(dog_id=31, name="Test Dog"))
@@ -57,7 +59,7 @@ class IdAccessTests(unittest.TestCase):
         self.owner = create_access_token(1)
         self.other = create_access_token(2, mfa_verified=True)
 
-    def tearDown(self):
+    def clean_database(self):
         self.db.close()
         database.Base.metadata.drop_all(database.engine, tables=self.tables)
 
